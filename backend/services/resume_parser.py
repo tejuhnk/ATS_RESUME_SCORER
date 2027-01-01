@@ -1,4 +1,5 @@
 import io
+import zipfile
 import magic
 from typing import Tuple, Optional, Tuple
 
@@ -44,17 +45,53 @@ def validate_file(file_data:bytes, filename:str)->Tuple[bool, str, Optional[str]
         mime_type=magic.from_buffer(file_data, mime=True)
     except Exception as e:
         return False, f"error deteminin the file type : {e}", None
-    
+
+    if mime_type in ('application/zip', 'application/x-zip-compressed') and _has_docx_signature(file_data, filename):
+        mime_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+
     if mime_type not in SUPPORTED_MIME_TYPES:
-        supported=', '.join(SUPPORTED_MIME_TYPES.keys()).upper()
-        return False, (
-            f'Unsupported file type: {mime_type}. '
-            f'Please upload one of: {supported}.'
-        ), None
+        # Some libmagic builds (notably on Windows) report OOXML packages as
+        # application/octet-stream. Recover only when the buffer carries the ZIP
+        # signature, the .docx extension, and DOCX package markers inside the
+        # file header — the extension alone is never trusted.
+        if (
+            mime_type == 'application/octet-stream'
+            and _has_docx_signature(file_data, filename)
+        ):
+            mime_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        else:
+            supported=', '.join(SUPPORTED_MIME_TYPES.keys()).upper()
+            return False, (
+                f'Unsupported file type: {mime_type}. '
+                f'Please upload one of: {supported}.'
+            ), None
     
     
 
     return True, '', SUPPORTED_MIME_TYPES[mime_type]
+
+
+def _has_docx_signature(file_data: bytes, filename: str) -> bool:
+    """True only when the buffer is an intact ZIP package containing DOCX parts.
+
+    Requires the PK\x03\x04 ZIP signature, the .docx extension, and a zip that
+    opens cleanly, passes CRC verification, and lists word/document.xml. A file
+    merely renamed to .docx, a plain zip, or a corrupted/truncated DOCX fails
+    at least one of these checks and stays rejected.
+    """
+    if not filename.lower().endswith('.docx'):
+        return False
+    if len(file_data) < 100:
+        return False
+    if not file_data.startswith(b'PK\x03\x04'):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_data)) as zf:
+            if zf.testzip() is not None:
+                return False
+            return 'word/document.xml' in zf.namelist()
+    except Exception:
+        return False
 
 def _extract_pdf_hyperlinks(file_data: bytes) -> str:
     urls = []

@@ -1,0 +1,40 @@
+# Keep the Docker build context small and keep secrets out of the image.
+# The backend Space only needs: Dockerfile, requirements.txt, backend/.
+
+# Never ship credentials or environment files into the image.
+.env
+.env.*
+**/.env
+**/.env.*
+frontend/.streamlit/secrets.toml
+**/secrets.toml*
+
+# Version control and local machine state.
+.git
+.gitignore
+.gitattributes
+
+# Local virtual environment — everything is installed inside the image.
+venv/
+
+# Python build artifacts.
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Runtime logs.
+backend/logs/
+*.log
+
+# Frontend and research material — this Space serves the backend only.
+frontend/
+jupyter notebooks/
+ml model/
+
+# Local editor/OS noise.
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

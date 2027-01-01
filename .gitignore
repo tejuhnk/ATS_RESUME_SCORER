@@ -12,3 +12,12 @@ __pycache__/
 # ML models
 *.safetensors
 *.pkl
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+frontend/.streamlit/secrets.toml

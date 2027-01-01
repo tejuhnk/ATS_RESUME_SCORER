@@ -1,15 +1,103 @@
+import hashlib
 import logging
+import threading
+import time
+
+import httpx
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from backend.core.config import SUPABASE_JWT_SECRET, SUPABASE_URL
+from backend.core.config import SUPABASE_ANON_KEY, SUPABASE_JWT_SECRET, SUPABASE_URL
 
 logger = logging.getLogger('ats_resume_scorer')
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 _ASYMMETRIC_ALGS = ['ES256', 'RS256']
+
+# Short-lived cache of tokens Supabase Auth has rejected, keyed by a SHA-256
+# digest of the token (raw tokens are never stored or logged). Only negative
+# results are cached, so a legitimate token is introspected on every request.
+_REVOKED_CACHE_TTL_SECONDS = 300
+_revoked_cache: dict[str, float] = {}
+_revoked_cache_lock = threading.Lock()
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
+def _remember_revocation(digest: str) -> None:
+    with _revoked_cache_lock:
+        _revoked_cache[digest] = time.time()
+
+
+def _is_known_revoked(digest: str) -> bool:
+    with _revoked_cache_lock:
+        seen_at = _revoked_cache.get(digest)
+    return seen_at is not None and (time.time() - seen_at) < _REVOKED_CACHE_TTL_SECONDS
+
+
+def _introspect_token(token: str) -> dict:
+    """Ask Supabase Auth whether the bearer token still identifies a live session.
+
+    Local JWT validation proves cryptographic validity, not revocation status;
+    this call closes that gap. Failures fail closed — a token is never accepted
+    when revocation could not be verified.
+    """
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        logger.error('Auth introspection is not configured (SUPABASE_URL / SUPABASE_ANON_KEY)')
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Cannot verify session — auth service is not configured',
+        )
+
+    digest = _token_digest(token)
+    if _is_known_revoked(digest):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='Session revoked or no longer valid',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+
+    url = f"{SUPABASE_URL.rstrip('/')}/auth/v1/user"
+    try:
+        response = httpx.get(
+            url,
+            headers={'apikey': SUPABASE_ANON_KEY, 'Authorization': f'Bearer {token}'},
+            timeout=10.0,
+        )
+    except Exception as exc:
+        logger.warning(f'Supabase Auth unreachable during token verification: {type(exc).__name__}')
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Cannot verify session — auth service unavailable',
+        )
+
+    if response.status_code == 200:
+        try:
+            return response.json()
+        except ValueError:
+            logger.warning('Supabase Auth returned a malformed user payload')
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail='Cannot verify session — auth service returned invalid data',
+            )
+
+    if response.status_code in (401, 403):
+        _remember_revocation(digest)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='Session revoked or no longer valid',
+            headers={'WWW-Authenticate': 'Bearer'},
+        )
+
+    logger.warning(f'Supabase Auth token verification returned HTTP {response.status_code}')
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail='Cannot verify session — auth service unavailable',
+    )
 
 _jwks_client: jwt.PyJWKClient | None = None
 
@@ -105,4 +193,15 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail='Token missing subject claim',
         )
+
+    # Signature/audience/expiry are proven; now confirm the session is still
+    # accepted by Supabase Auth so revoked (logged-out) tokens get a 401 too.
+    auth_user = _introspect_token(creds.credentials)
+    introspected_id = auth_user.get('id')
+    if introspected_id and introspected_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='Token subject does not match the authenticated user',
+        )
+
     return user_id
