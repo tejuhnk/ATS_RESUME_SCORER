@@ -20,14 +20,25 @@ except ImportError:
 
 
 def _secret(key: str, section: str = 'supabase') -> str:
-    """Read from env first, then fall back to st.secrets[section][key]."""
-    val = os.getenv(key, '')
+    """Read from env (.env / host) first, then st.secrets[section][key], then top-level st.secrets[key]."""
+    val = os.getenv(key, '').strip()
     if val:
         return val
     try:
-        return st.secrets[section][key]
-    except (KeyError, FileNotFoundError, AttributeError):
+        section_data = st.secrets.get(section)
+        if section_data is not None and key in section_data:
+            return str(section_data[key]).strip()
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        # Missing or unreadable secrets.toml (e.g. StreamlitSecretNotFoundError)
         return ''
+    return ''
+
+
+def _get_supabase_config() -> tuple[str, str]:
+    """Resolve current Supabase URL and anon key (avoids stale empty values from early import)."""
+    return _secret('SUPABASE_URL'), _secret('SUPABASE_ANON_KEY')
 
 
 SUPABASE_URL = _secret('SUPABASE_URL')
@@ -35,8 +46,14 @@ SUPABASE_ANON_KEY = _secret('SUPABASE_ANON_KEY')
 
 
 def _missing_config() -> str | None:
-    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
-        return 'Supabase is not configured — set SUPABASE_URL and SUPABASE_ANON_KEY in .env or .streamlit/secrets.toml'
+    url, key = _get_supabase_config()
+    missing = [name for name, val in (('SUPABASE_URL', url), ('SUPABASE_ANON_KEY', key)) if not val]
+    if missing:
+        return (
+            f"Supabase is not configured — missing {', '.join(missing)}. "
+            "Set SUPABASE_URL and SUPABASE_ANON_KEY in .env (local) or "
+            ".streamlit/secrets.toml / Streamlit Cloud Secrets (top-level or under [supabase])."
+        )
     return None
 
 
@@ -50,7 +67,8 @@ def get_client() -> Client | None:
     """
     if _missing_config():
         return None
-    return create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+    url, key = _get_supabase_config()
+    return create_client(url, key)
 
 
 # ── Cross-refresh session store ────────────────────────────────────────────────
@@ -110,11 +128,13 @@ def forget_session(sid: Optional[str]) -> None:
 # All calls pass the caller's own token, so the cached client's internal
 # session storage is never consulted and sessions stay isolated per sid.
 def _auth_url(path: str) -> str:
-    return f"{SUPABASE_URL.rstrip('/')}/auth/v1/{path}"
+    url, _ = _get_supabase_config()
+    return f"{url.rstrip('/')}/auth/v1/{path}"
 
 
 def _auth_headers(token: Optional[str] = None) -> Dict[str, str]:
-    headers = {'apikey': SUPABASE_ANON_KEY}
+    _, key = _get_supabase_config()
+    headers = {'apikey': key}
     if token:
         headers['Authorization'] = f'Bearer {token}'
     return headers
@@ -148,7 +168,7 @@ def _refresh_tokens(access_token: str, refresh_token: str) -> Dict[str, Any]:
         try:
             resp = httpx.post(
                 _auth_url('token?grant_type=refresh_token'),
-                headers={'apikey': SUPABASE_ANON_KEY, 'Content-Type': 'application/json'},
+                headers={'apikey': _get_supabase_config()[1], 'Content-Type': 'application/json'},
                 json={'refresh_token': refresh_token},
                 timeout=15,
             )
