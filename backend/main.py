@@ -1,4 +1,5 @@
 import logging
+import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,26 +16,91 @@ from backend.api.routes import router
 
 logger=logging.getLogger('ats_resume_scorer')
 
+
+class _LazySpacy:
+    """Loads the spaCy pipeline on first use; auth/history/PDF requests skip it.
+
+    Keeps a single shared instance behind a lock, so concurrent requests never
+    load duplicate models. Attribute access (e.g. `.pipe_names`) and calls
+    (`nlp(text)`) both trigger the one-time load.
+    """
+
+    def __init__(self, model_names):
+        self._names = tuple(model_names)
+        self._model = None
+        self._lock = threading.Lock()
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def _load(self):
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    import spacy
+                    last_error = None
+                    for name in self._names:
+                        try:
+                            self._model = spacy.load(name)
+                            logger.info(f'Loaded spaCy model {name} (lazy)')
+                            break
+                        except OSError as exc:
+                            last_error = exc
+                            logger.warning(f'spaCy model {name} unavailable: {exc}')
+                    if self._model is None:
+                        raise last_error
+        return self._model
+
+    def __call__(self, text):
+        return self._load()(text)
+
+    def __getattr__(self, item):
+        return getattr(self._load(), item)
+
+
+class _LazyEmbedder:
+    """Loads the Sentence Transformer (and PyTorch) only when encoding is needed.
+
+    Requests that never embed text — health checks, authentication, history,
+    PDF generation — therefore run without paying torch's memory footprint.
+    """
+
+    def __init__(self, model_name: str):
+        self._model_name = model_name
+        self._model = None
+        self._lock = threading.Lock()
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def _load(self):
+        if self._model is None:
+            with self._lock:
+                if self._model is None:
+                    from sentence_transformers import SentenceTransformer
+                    self._model = SentenceTransformer(self._model_name)
+                    logger.info(f'Loaded SentenceTransformer {self._model_name} (lazy)')
+        return self._model
+
+    def __getattr__(self, item):
+        return getattr(self._load(), item)
+
+
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     logger.info('Starting ATS Resume Analyzer API...')
 
-    logger.info(f'Loading spaCy NLP model: {SPACY_MODEL_PRIMARY}')
-    import spacy
-    try:
-        app.state.nlp = spacy.load(SPACY_MODEL_PRIMARY)
-        logger.info(f'Loaded {SPACY_MODEL_PRIMARY}')
-    except OSError:
-        logger.warning(f'{SPACY_MODEL_PRIMARY} not found — falling back to {SPACY_MODEL_SECONDARY}')
-        app.state.nlp = spacy.load(SPACY_MODEL_SECONDARY)
-        logger.info(f'Loaded {SPACY_MODEL_SECONDARY} (fallback)')
+    # Models load lazily on first analysis request. Keeping them out of the
+    # startup path keeps cold-start RSS low on memory-constrained CPU hosts
+    # (Render 512 MiB) and leaves auth/history/PDF requests model-free.
+    app.state.nlp = _LazySpacy((SPACY_MODEL_PRIMARY, SPACY_MODEL_SECONDARY))
+    app.state.embedder = _LazyEmbedder(SENTENCE_TRANSFORMER_MODEL)
+    logger.info(f'Lazy spaCy models configured: {SPACY_MODEL_PRIMARY} / {SPACY_MODEL_SECONDARY}')
+    logger.info(f'Lazy SentenceTransformer configured: {SENTENCE_TRANSFORMER_MODEL}')
 
-    logger.info(f'Loading SentenceTransformer: {SENTENCE_TRANSFORMER_MODEL}')
-    from sentence_transformers import SentenceTransformer
-    app.state.embedder = SentenceTransformer(SENTENCE_TRANSFORMER_MODEL)
-    logger.info(f'Loaded {SENTENCE_TRANSFORMER_MODEL}')
-
-    logger.info('All models loaded. API is ready to serve requests.')
+    logger.info('API is ready to serve requests.')
 
     yield
 

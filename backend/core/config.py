@@ -33,8 +33,12 @@ SUPPORTED_MIME_TYPES = {
 
 SUPPORTED_EXTENSIONS = {'.pdf', '.doc', '.docx'}
 
-SPACY_MODEL_PRIMARY="en_core_web_md" #better accuracy
-SPACY_MODEL_SECONDARY='en_core_web_sm'
+# spaCy model. CPU/memory-constrained hosts (Render 512 MiB) use the small
+# model by default; SPACY_MODEL=en_core_web_md restores the vector-rich model.
+# Usage audit: the code only consumes doc.ents and doc.noun_chunks — no word
+# vectors — so sm provides every component the pipeline needs.
+SPACY_MODEL_PRIMARY = os.getenv('SPACY_MODEL', 'en_core_web_sm')
+SPACY_MODEL_SECONDARY = 'en_core_web_sm'
 SENTENCE_TRANSFORMER_MODEL = os.getenv("SENTENCE_TRANSFORMER_MODEL", "all-MiniLM-L6-v2")
 
 # Score component weights — this is business logic treated as config

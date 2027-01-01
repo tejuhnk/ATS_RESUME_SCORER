@@ -55,7 +55,7 @@ source venv/bin/activate         # Windows: venv\Scripts\activate
 
 ```bash
 pip install -r requirements.txt
-python -m spacy download en_core_web_md
+python -m spacy download en_core_web_sm    # default; use en_core_web_md for higher accuracy
 ```
 
 WeasyPrint needs system libraries on Linux:
@@ -124,6 +124,7 @@ The FastAPI backend ships as a Docker Space. The `Dockerfile` at the repo root b
 | `GROQ_API_KEY` | yes | Groq LLM suggestions |
 | `SUPABASE_JWT_SECRET` | optional | Only needed if Supabase issues legacy HS256 tokens |
 | `SENTENCE_TRANSFORMER_MODEL` | optional | Override the embedding model (defaults to `all-MiniLM-L6-v2`) |
+| `SPACY_MODEL` | optional | Override the spaCy model (defaults to memory-lean `en_core_web_sm`; `en_core_web_md` needs the larger model installed) |
 
 No `.env` file, key, or token is copied into the image (see `.dockerignore`); everything sensitive arrives as runtime environment variables from the Space. A public liveness probe is available at `GET /api/v1/health`.
 

@@ -37,8 +37,9 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# spaCy model matching backend/core/config.py SPACY_MODEL_PRIMARY.
-RUN python -m spacy download en_core_web_md
+# spaCy models: small model is the memory-lean default; md stays available for
+# hosts that opt in via SPACY_MODEL=en_core_web_md.
+RUN python -m spacy download en_core_web_md && python -m spacy download en_core_web_sm
 
 # Pre-download the Sentence Transformer model so the Space does not need to
 # fetch it on first boot; cache lives under the UID-1000 user's home.
